@@ -8,14 +8,27 @@ Concurrency model (single process, multiple worker threads)
 * A flush holds the per-entry lock only long enough to snapshot the current
   revision and later to publish the flushed revision. The actual disk write
   happens without the entry lock, so a new write to the same page can land in
-  memory while the previous revision is still being written.
+  memory while the previous revision is still being written (this is the
+  explicit-flush path and its lock-free I/O is deliberate).
 * A separate per-entry ``flush_lock`` serializes disk flushes of one page,
   guaranteeing that revisions reach the disk in order and that a slow flush
   cannot be overtaken by a faster one writing a newer revision.
-* Eviction may only remove a page whose current revision is already durable
-  (``revision == flushed_revision``). When room must be made, the victim is
-  flushed first; if that flush fails the victim keeps all its modifications,
-  stays in the cache and the caller receives :class:`EvictionError`.
+* Eviction claims a victim by setting ``evicting`` under the entry lock while
+  holding the registry lock. That flag is a write fence: every ``write_page``
+  commits its revision *and* re-checks the flag inside the same entry-lock
+  critical section; if the entry was claimed it aborts the commit and re-obtains
+  the page (waiting for eviction to finish, then loading the durable revision
+  or creating a fresh entry). A writer that commits before the claim is included
+  in the eviction snapshot because claiming/snapshotting take the same lock.
+  Thus the revision an eviction flushes is always the entry's final revision.
+* A successfully evicted entry is popped from the registry and marked
+  ``evicted`` (permanent, unlike ``evicting`` which is cleared afterwards) so
+  any late writer still holding the old object retries instead of mutating a
+  dead entry. Eviction may only remove a page once its current revision is
+  durable (``revision == flushed_revision`` after the eviction flush). If that
+  flush fails the victim is neither popped nor marked dead: it keeps all of its
+  modifications, stays in the cache and the caller receives
+  :class:`EvictionError`.
 """
 
 from __future__ import annotations
@@ -47,7 +60,12 @@ class PageEntry:
     lock: threading.RLock = field(default_factory=threading.RLock)
     cond: threading.Condition = field(init=False)
     flush_lock: threading.Lock = field(default_factory=threading.Lock)
+    # True while an eviction is in progress (waiters block on ``cond``).
     evicting: bool = False
+    # Permanently True on an entry that has been removed from the registry
+    # after a successful eviction. Late writers holding this object must
+    # re-obtain the page instead of committing into a discarded entry.
+    evicted: bool = False
 
     def __post_init__(self) -> None:
         self.cond = threading.Condition(self.lock)
@@ -160,14 +178,22 @@ class BufferPool:
         dirty victim is flushed and then dropped. If that flush fails the
         victim keeps all of its in-memory modifications, stays cached and the
         caller receives :class:`EvictionError`.
+
+        Interleaving with a concurrent PUT to the victim is serialized by the
+        ``evicting`` fence plus the write-side re-check in :meth:`write_page`:
+        a write that commits before the claim is flushed as part of this
+        eviction; a write that reaches its commit after the claim retries on a
+        fresh/loaded entry instead of mutating the doomed object.
         """
         with self._registry_lock:
             victim_id: str | None = None
             victim: PageEntry | None = None
             for page_id, entry in self._pages.items():  # LRU -> MRU order
                 with entry.lock:
-                    if entry.evicting:
+                    if entry.evicting or entry.evicted:
                         continue
+                    # Claim the victim while holding its lock. This is the
+                    # fence that serializes against write_page's commit.
                     entry.evicting = True
                     victim_id, victim = page_id, entry
                     break
@@ -177,29 +203,47 @@ class BufferPool:
         assert victim_id is not None and victim is not None
         try:
             with victim.flush_lock:
-                with victim.lock:
-                    revision, data = victim.revision, victim.data
-                    was_dirty = victim.dirty
-                if was_dirty:
-                    # Disk I/O without the entry lock: other pages remain fully
-                    # available while this flush is in progress.
+                # Snapshot and flush until the snapshot revision is the current
+                # one and is published durable. Under the evicting fence no
+                # gated write can commit after the snapshot, so a single pass
+                # normally suffices; the loop also covers a concurrent explicit
+                # flush that advanced flushed_revision first.
+                while True:
+                    with victim.lock:
+                        revision, data = victim.revision, victim.data
+                        if victim.flushed_revision >= revision:
+                            break
+                    # Disk I/O without the entry lock: other pages and explicit
+                    # flushes stay responsive; the victim's own writes are
+                    # fenced by ``evicting``.
                     self._storage.write(victim_id, revision, data)
                     with victim.lock:
-                        victim.flushed_revision = revision
-                # Lock order is always registry -> entry, so the registry is
-                # never acquired while an entry lock is held. Remove the
-                # victim from the dictionary first (it stays marked evicting
-                # until that is done), then wake any waiters; a racing caller
-                # will simply load/create a fresh entry.
-                with self._registry_lock:
-                    self._pages.pop(victim_id, None)
-                with victim.lock:
-                    victim.evicting = False
-                    victim.cond.notify_all()
+                        # Flushes are serialized by flush_lock, so
+                        # flushed_revision only moves forward.
+                        if victim.flushed_revision < revision:
+                            victim.flushed_revision = revision
+                        if victim.revision == revision:
+                            break
+                        # A newer revision appeared after the snapshot (only
+                        # possible for a writer that bypassed the fence); flush
+                        # it on the next pass so the final state is durable.
+
+            # Lock order is always registry -> entry; the registry is never
+            # acquired while an entry lock is held. Remove the victim from the
+            # dictionary first, then retire the entry and wake any waiters.
+            with self._registry_lock:
+                self._pages.pop(victim_id, None)
+            with victim.lock:
+                victim.evicted = True
+                victim.evicting = False
+                victim.cond.notify_all()
         except OSError as exc:
             with victim.lock:
-                # Nothing was published: data, revision and flushed_revision
-                # are all unchanged, so every modification is preserved.
+                # The victim was never popped and no newer revision was
+                # published by a failed write: data, revision and
+                # flushed_revision are unchanged (or an earlier loop pass
+                # published an already-durable revision), so every
+                # modification is preserved in the still-cached entry.
                 victim.evicting = False
                 victim.cond.notify_all()
             raise EvictionError(
@@ -232,22 +276,31 @@ class BufferPool:
         # Normalize to the fixed page size; short writes are zero-padded.
         data = data + b"\x00" * (self.page_size - len(data))
 
-        entry = self._obtain_entry(page_id, create=True)
-        with entry.lock:
-            entry.revision += 1
-            entry.data = data
-            revision = entry.revision
-            flushed_revision = entry.flushed_revision
-        with self._registry_lock:
-            if page_id in self._pages:
-                self._touch_locked(page_id)
-        return {
-            "page_id": page_id,
-            "revision": revision,
-            "flushed_revision": flushed_revision,
-            "dirty": revision != flushed_revision,
-            "size": self.page_size,
-        }
+        while True:
+            entry = self._obtain_entry(page_id, create=True)
+            with entry.lock:
+                # Fence against a concurrent eviction that claimed this exact
+                # entry after _obtain_entry returned. The check and the revision
+                # bump are one critical section, so the ordering is linearizable:
+                # either this commit lands before the eviction claim (and the
+                # eviction flushes the new revision) or the claim is visible
+                # here and we abandon the doomed entry and re-obtain.
+                if entry.evicting or entry.evicted:
+                    continue
+                entry.revision += 1
+                entry.data = data
+                revision = entry.revision
+                flushed_revision = entry.flushed_revision
+            with self._registry_lock:
+                if page_id in self._pages:
+                    self._touch_locked(page_id)
+            return {
+                "page_id": page_id,
+                "revision": revision,
+                "flushed_revision": flushed_revision,
+                "dirty": revision != flushed_revision,
+                "size": self.page_size,
+            }
 
     def flush_page(self, page_id: str) -> dict:
         validate_page_id(page_id)
