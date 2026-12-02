@@ -1,0 +1,25 @@
+services:
+  bufferpool:
+    build: .
+    image: bufferpool-api:latest
+    ports:
+      - "8000:8000"
+    environment:
+      # Fixed page size in bytes.
+      BP_PAGE_SIZE: "4096"
+      # Maximum number of distinct pages kept in memory.
+      BP_MAX_CACHED_PAGES: "3"
+      # Start with healthy, fast disk writes; faults can be toggled at
+      # runtime via POST /admin/faults without rebuilding/restarting.
+      BP_WRITE_DELAY_SECONDS: "0"
+      BP_WRITE_FAIL: "false"
+    volumes:
+      - bufferpool-data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  bufferpool-data:
